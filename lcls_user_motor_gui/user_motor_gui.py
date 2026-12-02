@@ -278,6 +278,7 @@ class MainWindow(DesignerDisplay, QWidget):
         self.expert_widget.coe_drive_list = self.coeList.copy()
         self.expert_widget.coe_encoder_list = self.coeList.copy()
         self.user_input_widget.ncList = self.ncList.copy()
+        self.user_input_widget.coeList = self.coeList.copy()
         self.user_input_widget.pvDict = self.pvDict
         self.linker_widget.pvDict = self.pvDict
         self.expert_widget.pvDict = self.pvDict
