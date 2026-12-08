@@ -231,6 +231,38 @@ class StageSettings(DesignerDisplay, QDialog):
             )
             return
 
+        # Query target hardware early for compatibility check
+        target_drive_id = self.get_linked_drive_id(target_axis_index)
+        target_enc_id = self.get_linked_encoder_id(target_axis_index)
+        self.logger.debug(
+            f"Target hardware - drive: {target_drive_id}, encoder: {target_enc_id}"
+        )
+
+        # Check hardware configuration compatibility
+        source_drive_id = config.metadata.get("drive_id")
+        source_enc_id = config.metadata.get("encoder_id")
+        self.logger.debug(
+            f"Source hardware - drive: {source_drive_id}, encoder: {source_enc_id}"
+        )
+
+        if not self._is_hardware_config_compatible(
+            source_drive_id, source_enc_id, target_drive_id, target_enc_id
+        ):
+            error_message = self._get_incompatibility_message(
+                source_drive_id,
+                source_enc_id,
+                target_drive_id,
+                target_enc_id,
+                target_axis_name,
+            )
+            self.logger.warning(f"Hardware config incompatibility: {error_message}")
+            QMessageBox.warning(
+                self,
+                "Incompatible Hardware Configuration",
+                error_message,
+            )
+            return
+
         target_axis_prefix = (
             f"{self.user_input_widget.prefixName}:MMS:{target_axis_index + 1:02}:NC:"
         )
@@ -243,15 +275,175 @@ class StageSettings(DesignerDisplay, QDialog):
         if source_axis_prefix is not None and "axis_prefix" not in config.get_macros():
             config = config.configure_macros({"axis_prefix": source_axis_prefix})
 
+        # Check if config contains COE parameters
+        config_has_drive_coe = any(
+            "${drive_coe_prefix}" in str(item) for item in config.data
+        )
+        config_has_encoder_coe = any(
+            "${encoder_coe_prefix}" in str(item) for item in config.data
+        )
+        self.logger.debug(
+            f"Config has drive_coe_prefix: {config_has_drive_coe}, "
+            f"encoder_coe_prefix: {config_has_encoder_coe}"
+        )
+
+        # Try to get target hardware COE prefixes and build macros
+        if config_has_drive_coe and not target_drive_id:
+            self.logger.warning(
+                f"Config contains drive COE params but target axis {target_axis_name} "
+                "has no linked drive. Drive COE params will not be applied."
+            )
+        elif target_drive_id and config_has_drive_coe:
+            target_drive_channel = self.get_linked_drive_channel(target_axis_index)
+            drive_coe_prefix, _ = self.get_coe_pvs_for_hardware(
+                target_drive_id, target_drive_channel, prefix_key="drive_coe_prefix"
+            )
+            macros["drive_coe_prefix"] = drive_coe_prefix
+            self.logger.info(
+                f"Using drive COE prefix for {target_axis_name}: {drive_coe_prefix}"
+            )
+
+        # Same for encoder
+        if config_has_encoder_coe and not target_enc_id:
+            self.logger.warning(
+                f"Config contains encoder COE params but target axis {target_axis_name} "
+                "has no linked encoder. Encoder COE params will not be applied."
+            )
+        elif target_enc_id and config_has_encoder_coe:
+            target_enc_channel = self.get_linked_encoder_channel(target_axis_index)
+            enc_coe_prefix, _ = self.get_coe_pvs_for_hardware(
+                target_enc_id, target_enc_channel, prefix_key="encoder_coe_prefix"
+            )
+            macros["encoder_coe_prefix"] = enc_coe_prefix
+            self.logger.info(
+                f"Using encoder COE prefix for {target_axis_name}: {enc_coe_prefix}"
+            )
+
         applied_config = config.apply_macros(macros)
+
+        # Detect unreplaced template variables
+        unreplaced_vars = self._find_unreplaced_template_vars(applied_config)
+        if unreplaced_vars:
+            self.logger.warning(
+                f"Found unreplaced template variables: {unreplaced_vars}. "
+                "Some PVs may not apply correctly."
+            )
+            QMessageBox.warning(
+                self,
+                "Partial Config Apply",
+                f"Some parameters reference missing hardware:\n{', '.join(sorted(unreplaced_vars))}\n\n"
+                "Only compatible parameters will be applied.",
+            )
+
         for setpoint, readback, value in applied_config.data:
             self.logger.debug(
                 f"applying config pv: setpoint={setpoint}, readback={readback}, value={value}"
             )
 
-        self.logger.info(f"applying {len(config.data)} values to {target_axis_name}")
+        self.logger.info(
+            f"applying {len(applied_config.data)} values to {target_axis_name}"
+        )
         put_live_config(applied_config)
         self.logger.info("finished apply_config_to_axis")
+
+    def _is_hardware_config_compatible(
+        self,
+        source_drive_id: str | None,
+        source_enc_id: str | None,
+        target_drive_id: str | None,
+        target_enc_id: str | None,
+    ) -> bool:
+        """
+        Check if source config hardware pattern matches target axis pattern.
+
+        Returns True if:
+        - Both have separate drive/encoder hardware, OR
+        - Both have same drive/encoder hardware
+
+        Returns False if pattern mismatch.
+        """
+        # Extract hardware TYPE (e.g., "EL7062" from "EL7062_1")
+        source_drive_type = source_drive_id.split("_")[0] if source_drive_id else None
+        source_enc_type = source_enc_id.split("_")[0] if source_enc_id else None
+        target_drive_type = target_drive_id.split("_")[0] if target_drive_id else None
+        target_enc_type = target_enc_id.split("_")[0] if target_enc_id else None
+
+        # Pattern 1: Source has separate hardware (drive ≠ encoder)
+        source_separate = source_drive_type != source_enc_type
+
+        # Pattern 2: Target has separate hardware (drive ≠ encoder)
+        target_separate = target_drive_type != target_enc_type
+
+        # Patterns must match
+        if source_separate != target_separate:
+            self.logger.debug(
+                f"Pattern mismatch: source_separate={source_separate}, "
+                f"target_separate={target_separate}"
+            )
+            return False
+
+        # If both separate, verify same types in same positions
+        if source_separate:
+            match = (
+                source_drive_type == target_drive_type
+                and source_enc_type == target_enc_type
+            )
+            if not match:
+                self.logger.debug(
+                    f"Type mismatch: source drive={source_drive_type} enc={source_enc_type}, "
+                    f"target drive={target_drive_type} enc={target_enc_type}"
+                )
+            return match
+
+        # If both same, they're compatible (can use either's COE params)
+        self.logger.debug("Both have same hardware configuration - compatible")
+        return True
+
+    def _get_incompatibility_message(
+        self,
+        source_drive_id: str | None,
+        source_enc_id: str | None,
+        target_drive_id: str | None,
+        target_enc_id: str | None,
+        target_axis_name: str,
+    ) -> str:
+        """Generate detailed error message explaining hardware incompatibility."""
+        source_drive_type = (
+            source_drive_id.split("_")[0] if source_drive_id else "Unknown"
+        )
+        source_enc_type = source_enc_id.split("_")[0] if source_enc_id else "Unknown"
+        target_drive_type = (
+            target_drive_id.split("_")[0] if target_drive_id else "Unknown"
+        )
+        target_enc_type = target_enc_id.split("_")[0] if target_enc_id else "Unknown"
+
+        source_separate = source_drive_type != source_enc_type
+        target_separate = target_drive_type != target_enc_type
+
+        if source_separate and not target_separate:
+            return (
+                f"Configuration mismatch for {target_axis_name}:\n\n"
+                f"Config requires: Drive ({source_drive_type}) + Encoder ({source_enc_type})\n"
+                f"Target has: Drive ({target_drive_type}) + Encoder ({target_enc_type}) [same hardware]\n\n"
+                f"These configurations are incompatible.\n"
+                f"Please select a different config or save a new one for this axis."
+            )
+        elif not source_separate and target_separate:
+            return (
+                f"Configuration mismatch for {target_axis_name}:\n\n"
+                f"Config requires: Drive ({source_drive_type}) + Encoder ({source_enc_type}) [same hardware]\n"
+                f"Target has: Drive ({target_drive_type}) + Encoder ({target_enc_type})\n\n"
+                f"These configurations are incompatible.\n"
+                f"Please select a different config or save a new one for this axis."
+            )
+        else:
+            return (
+                f"Configuration mismatch for {target_axis_name}:\n\n"
+                f"Config requires: Drive ({source_drive_type}) + Encoder ({source_enc_type})\n"
+                f"Target has: Drive ({target_drive_type}) + Encoder ({target_enc_type})\n\n"
+                f"These configurations are incompatible.\n"
+                f"Please select a different config or save a new one for this axis."
+            )
 
     def get_config_axis_prefix(self, config: ValueConfig) -> str | None:
         """Return the source axis NC PV prefix stored in or inferred from a config."""
@@ -268,6 +460,17 @@ class StageSettings(DesignerDisplay, QDialog):
                     if match is not None:
                         return match.group(0)
         return None
+
+    def _find_unreplaced_template_vars(self, config: ValueConfig) -> set[str]:
+        """Find any unreplaced ${var} template variables in config data."""
+        var_pattern = re.compile(r"\$\{([^}]+)\}")
+        unreplaced = set()
+        for data_tuple in config.data:
+            for item in data_tuple:
+                if isinstance(item, str):
+                    matches = var_pattern.findall(item)
+                    unreplaced.update(matches)
+        return unreplaced
 
     def get_linked_drive_id(self, axis_index: int) -> str | None:
         """Get the hardware ID of the drive linked to an axis."""
