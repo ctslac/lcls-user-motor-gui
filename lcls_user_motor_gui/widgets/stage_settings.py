@@ -344,7 +344,7 @@ class StageSettings(DesignerDisplay, QDialog):
             f"applying {len(applied_config.data)} values to {target_axis_name}"
         )
         put_live_config(applied_config)
-        self.logger.info("finished apply_config_to_axis")
+        self.logger.info(f"✓ Config successfully applied to {target_axis_name}")
 
     def _is_hardware_config_compatible(
         self,
